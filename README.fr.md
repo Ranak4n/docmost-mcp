@@ -34,11 +34,12 @@ Vérifiés avec Docmost 0.97.0 (édition Community) et Node.js 22.
 | `create_page` | Le titre demandé était remplacé par le premier titre du contenu (retiré du corps), ou par le nom de fichier avec des `_` à la place des espaces. | La page reçoit exactement le titre demandé et le corps reste intact. |
 | `get_page` | Les tableaux étaient renvoyés sans la ligne de séparation `\| --- \|` (ce n'est pas un tableau Markdown valide). | Une ligne de séparation est écrite ; les cellules restent sur une seule ligne. |
 | `update_page` | Les tableaux étaient supprimés sans erreur (aucun nœud de tableau dans le schéma). | Les tableaux sont conservés (`@tiptap/extension-table`, figé en 3.18.0). |
+| `update_page` | Les callouts étaient écrits en texte brut `:::info` et l'état coché des tâches était perdu. | Les nœuds Docmost `callout`, `taskList` et `taskItem` sont dans le schéma et l'analyseur Markdown (`src/lib/markdown-to-html.ts`) les produit. |
 | `update_page` | Chaque aller-retour lecture / mise à jour ajoutait une ligne vide à la fin de chaque bloc de code. | Le saut de ligne en trop est supprimé. |
 
 ## Limites connues
 
-- Les callouts, listes de tâches, mentions et liens internes peuvent être **lus** (callouts sous la forme `:::type`, mentions sous la forme `@Titre`) mais ne sont pas reconstruits par `update_page` : l'analyseur Markdown ne produit que des nœuds standard. Les mentions perdent l'identifiant de la page cible à la lecture. Non couverts par les tests.
+- Les callouts (`:::info`, `:::success`, `:::warning`, `:::danger`) et les listes de tâches (`- [ ]` / `- [x]`) sont conservés par `update_page` (nœuds Docmost `callout`, `taskList`, `taskItem`). Les mentions et liens internes peuvent être **lus** (mentions sous la forme `@Titre`) mais ne sont pas reconstruits par `update_page` ; les mentions perdent l'identifiant de la page cible à la lecture. Testé sur Docmost 0.97.0 : création, mise à jour, aller-retour de relecture stable.
 - `update_page` n'est enregistré qu'après le délai de Docmost (environ 10 s) : un `get_page` juste après l'appel peut encore renvoyer l'ancien contenu. Le serveur garde la connexion WebSocket ouverte 15 s après sa réponse : son processus doit donc rester actif.
 - `update_page` remplace tout le contenu de la page. La mise en forme propre à Docmost qui n'a pas d'équivalent Markdown est perdue.
 - L'authentification se fait une seule fois, au démarrage, avec le mot de passe du compte. Le jeton n'est pas renouvelé : redémarrer le serveur à son expiration.

@@ -34,11 +34,12 @@ Checked against Docmost 0.97.0 (Community Edition) with Node.js 22.
 | `create_page` | The requested title was replaced by the first heading of the content (which was also removed from the body), or by the file name with underscores instead of spaces. | The page gets exactly the requested title and the body is left intact. |
 | `get_page` | Tables were returned without the `\| --- \|` separator row (not a valid Markdown table). | A separator row is written; cells stay on one line. |
 | `update_page` | Tables were silently dropped (no table node in the schema). | Tables are kept (`@tiptap/extension-table`, pinned to 3.18.0). |
+| `update_page` | Callouts were written as plain `:::info` text and the checked state of task items was lost. | Docmost `callout`, `taskList` and `taskItem` nodes are in the schema and the Markdown parser (`src/lib/markdown-to-html.ts`) produces them. |
 | `update_page` | Each read/update round trip added a blank line at the end of every code block. | The extra newline is removed. |
 
 ## Known limitations
 
-- Callouts, task lists, mentions and internal page links can be **read** (callouts as `:::type`, mentions as `@Title`) but are not rebuilt by `update_page`: the Markdown parser only produces standard nodes. Mentions lose the target page ID when read. Not covered by the tests.
+- Callouts (`:::info`, `:::success`, `:::warning`, `:::danger`) and task lists (`- [ ]` / `- [x]`) are kept by `update_page` (Docmost `callout` / `taskList` / `taskItem` nodes). Mentions and internal page links can be **read** (mentions as `@Title`) but are not rebuilt by `update_page`; mentions lose the target page ID when read. Tested on Docmost 0.97.0: create, update, read-back round trip stable.
 - `update_page` persists after Docmost's debounce (about 10 s): a `get_page` right after the call can still return the old content. The server process keeps the WebSocket open for 15 s after answering, so it must stay running.
 - `update_page` replaces the whole content of the page. Docmost's own formatting that has no Markdown equivalent is lost.
 - Authentication is done once, at startup, with the account's password. The token is not renewed: restart the server when it expires.

@@ -2,7 +2,7 @@ import { HocuspocusProvider } from "@hocuspocus/provider";
 import { TiptapTransformer } from "@hocuspocus/transformer";
 import * as Y from "yjs";
 import WebSocket from "ws";
-import { marked } from "marked";
+import { markdownToHtml } from "./markdown-to-html.js";
 import { generateJSON } from "@tiptap/html";
 import { JSDOM } from "jsdom";
 import { tiptapExtensions } from "./tiptap-extensions.js";
@@ -32,7 +32,7 @@ export async function updatePageContentRealtime(
   // 1. Convert Markdown to HTML
   // marked ends every code block with a newline that Tiptap would keep as an
   // extra blank line: it grew by one line at each read/update round trip.
-  const html = (await marked.parse(markdownContent)).replace(
+  const html = (await markdownToHtml(markdownContent)).replace(
     /\n<\/code><\/pre>/g,
     "</code></pre>",
   );

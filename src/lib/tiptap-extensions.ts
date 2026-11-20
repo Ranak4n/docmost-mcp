@@ -7,6 +7,8 @@ import {
   TableHeader,
   TableCell,
 } from "@tiptap/extension-table";
+import { TaskList, TaskItem } from "@tiptap/extension-list";
+import { Callout } from "./callout.js";
 
 // Define extensions compatible with standard Markdown features
 // We use the default Tiptap extensions to handle basic content
@@ -31,4 +33,9 @@ export const tiptapExtensions = [
   TableRow,
   TableHeader,
   TableCell,
+  // Docmost task lists and callouts: without these nodes in the schema they are
+  // flattened (checked state lost, ":::info" kept as text) by update_page.
+  TaskList,
+  TaskItem.configure({ nested: true }),
+  Callout,
 ];
