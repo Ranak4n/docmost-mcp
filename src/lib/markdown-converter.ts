@@ -121,15 +121,28 @@ export function convertProseMirrorToMarkdown(content: any): string {
         const youtubeUrl = node.attrs?.src || "";
         return `📺 [YouTube Video](${youtubeUrl})`;
 
-      case "table":
-        return nodeContent.map(processNode).join("\n");
+      case "table": {
+        // GitHub-flavoured Markdown needs a separator row after the first row,
+        // otherwise the output is not a table.
+        const rows = nodeContent.map(processNode);
+        if (rows.length === 0) return "";
+        const columns = (nodeContent[0].content || []).length || 1;
+        const separator = "| " + Array(columns).fill("---").join(" | ") + " |";
+        return [rows[0], separator, ...rows.slice(1)].join("\n");
+      }
 
       case "tableRow":
         return "| " + nodeContent.map(processNode).join(" | ") + " |";
 
       case "tableCell":
       case "tableHeader":
-        return nodeContent.map(processNode).join("");
+        // A cell must stay on one line: paragraphs are joined with <br> and
+        // pipes are escaped.
+        return nodeContent
+          .map(processNode)
+          .join("<br>")
+          .replace(/\|/g, "\\|")
+          .replace(/\n/g, "<br>");
 
       case "callout":
         const calloutType = node.attrs?.type || "info";
