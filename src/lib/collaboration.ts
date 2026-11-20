@@ -30,7 +30,12 @@ export async function updatePageContentRealtime(
   );
 
   // 1. Convert Markdown to HTML
-  const html = await marked.parse(markdownContent);
+  // marked ends every code block with a newline that Tiptap would keep as an
+  // extra blank line: it grew by one line at each read/update round trip.
+  const html = (await marked.parse(markdownContent)).replace(
+    /\n<\/code><\/pre>/g,
+    "</code></pre>",
+  );
 
   // 2. Convert HTML to ProseMirror JSON
   const tiptapJson = generateJSON(html, tiptapExtensions);
