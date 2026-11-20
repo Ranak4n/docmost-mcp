@@ -211,7 +211,15 @@ class DocmostClient {
     const form = new FormData();
     form.append("spaceId", spaceId);
 
-    const fileContent = Buffer.from(content, "utf-8");
+    // Docmost derives the page title from the first heading of the imported
+    // Markdown (and removes it from the body), or else from the file name with
+    // spaces replaced by underscores. To keep the requested title verbatim and
+    // the body intact, the title is prepended as a first-level heading.
+    const requestedTitle = (title || "").replace(/\s+/g, " ").trim();
+    const markdown = requestedTitle
+      ? `# ${requestedTitle}\n\n${content}`
+      : content;
+    const fileContent = Buffer.from(markdown, "utf-8");
     form.append("file", fileContent, {
       filename: `${title || "import"}.md`,
       contentType: "text/markdown",
@@ -227,6 +235,14 @@ class DocmostClient {
       headers,
     });
     const newPageId = response.data.data.id;
+
+    // Make sure the title is exactly the requested one, whatever the import did.
+    if (requestedTitle) {
+      await this.client.post("/pages/update", {
+        pageId: newPageId,
+        title: requestedTitle,
+      });
+    }
 
     // 2. Move to parent if needed
     if (parentPageId) {
