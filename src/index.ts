@@ -283,8 +283,10 @@ class DocmostClient {
       spaceId,
     });
 
-    // Filter search results (data is directly an array)
-    const items = response.data?.data || [];
+    // Older Docmost versions return the results directly as an array in `data`,
+    // recent ones (checked on 0.97) wrap them in `data.items`. Accept both.
+    const payload = response.data?.data;
+    const items = Array.isArray(payload) ? payload : payload?.items || [];
     const filteredItems = items.map((item: any) => filterSearchResult(item));
 
     return {
