@@ -1,6 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import FormData from "form-data";
 import axios, { AxiosInstance } from "axios";
 import { z } from "zod";
 import {
@@ -10,12 +9,16 @@ import {
   filterPage,
   filterSearchResult,
 } from "./lib/filters.js";
-import { convertProseMirrorToMarkdown } from "./lib/markdown-converter.js";
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
-import { updatePageContentRealtime } from "./lib/collaboration.js";
-import { getCollabToken, performLogin } from "./lib/auth-utils.js";
+import { performLogin } from "./lib/auth-utils.js";
+import {
+  prepareMarkdownForDocmost,
+  restoreMarkdownFromDocmost,
+} from "./lib/docmost-markdown.js";
+
+export type ContentOperation = "replace" | "append" | "prepend";
 
 // Read version from package.json
 const __filename = fileURLToPath(import.meta.url);
@@ -146,50 +149,43 @@ class DocmostClient {
     return response.data?.data?.items || [];
   }
 
+  /**
+   * Get a page with its content as Markdown.
+   *
+   * The Markdown is produced by Docmost itself (`format: "markdown"`, available
+   * since Docmost 0.97), then adjusted for what that export cannot express
+   * (mentions, line breaks in table cells), using the stored ProseMirror JSON.
+   */
   async getPage(pageId: string) {
     await this.ensureAuthenticated();
-    const response = await this.client.post("/pages/info", { pageId });
-    const resultData = response.data.data; // Assuming data is nested under 'data'
-
-    let content = resultData.content
-      ? convertProseMirrorToMarkdown(resultData.content)
-      : ""; // Default to empty string
+    const [mdResponse, jsonResponse] = await Promise.all([
+      this.client.post("/pages/info", { pageId, format: "markdown" }),
+      this.client.post("/pages/info", { pageId }),
+    ]);
+    const resultData = mdResponse.data.data;
+    const content = restoreMarkdownFromDocmost(
+      typeof resultData.content === "string" ? resultData.content : "",
+      jsonResponse.data?.data?.content,
+    );
 
     // Always fetch subpages to provide context to the agent
     let subpages: any[] = [];
-
     try {
       subpages = await this.listSidebarPages(resultData.spaceId, pageId);
     } catch (e: any) {
-      console.warn("Failed to fetch subpages:", e);
-    }
-
-    // Resolve subpages if the placeholder exists
-    if (content && content.includes("{{SUBPAGES}}")) {
-      if (subpages && subpages.length > 0) {
-        const list = subpages
-          .map((p: any) => `- [${p.title}](page:${p.id})`)
-          .join("\n");
-        content = content.replace("{{SUBPAGES}}", `### Subpages\n${list}`);
-      } else {
-        content = content.replace("{{SUBPAGES}}", "");
-      }
+      console.error("Failed to fetch subpages:", e?.message || e);
     }
 
     return {
       data: filterPage(resultData, content, subpages),
-      success: response.data.success,
+      success: mdResponse.data.success,
     };
   }
 
   /**
-   * Create a new page with title and content.
-   *
-   * Note: As long as Docmost doesn't provide a /pages/create endpoint that allows
-   * setting content directly, we must use the /pages/import workaround to create
-   * pages with initial content. This method:
-   * 1. Creates the page via /pages/import (which supports content)
-   * 2. Moves it to the correct parent if specified
+   * Create a new page with title and Markdown content, through the native
+   * `pages/create` endpoint (Docmost converts the Markdown with its own editor
+   * schema, so the title is kept verbatim and every block type is supported).
    */
   async createPage(
     title: string,
@@ -198,97 +194,51 @@ class DocmostClient {
     parentPageId?: string,
   ) {
     await this.ensureAuthenticated();
-
-    if (parentPageId) {
-      try {
-        await this.getPage(parentPageId);
-      } catch (e) {
-        throw new Error(`Parent page with ID ${parentPageId} not found.`);
-      }
-    }
-
-    // 1. Create content via Import (using multipart/form-data)
-    const form = new FormData();
-    form.append("spaceId", spaceId);
-
-    // Docmost derives the page title from the first heading of the imported
-    // Markdown (and removes it from the body), or else from the file name with
-    // spaces replaced by underscores. To keep the requested title verbatim and
-    // the body intact, the title is prepended as a first-level heading.
-    const requestedTitle = (title || "").replace(/\s+/g, " ").trim();
-    const markdown = requestedTitle
-      ? `# ${requestedTitle}\n\n${content}`
-      : content;
-    const fileContent = Buffer.from(markdown, "utf-8");
-    form.append("file", fileContent, {
-      filename: `${title || "import"}.md`,
-      contentType: "text/markdown",
+    const response = await this.client.post("/pages/create", {
+      spaceId,
+      title: (title || "").replace(/\s+/g, " ").trim(),
+      ...(parentPageId && { parentPageId }),
+      ...(content && {
+        content: prepareMarkdownForDocmost(content),
+        format: "markdown",
+      }),
     });
-
-    const headers = {
-      ...form.getHeaders(),
-      Authorization: `Bearer ${this.token}`,
-    };
-
-    // Use raw axios call for FormData handling
-    const response = await axios.post(`${API_URL}/pages/import`, form, {
-      headers,
-    });
-    const newPageId = response.data.data.id;
-
-    // Make sure the title is exactly the requested one, whatever the import did.
-    if (requestedTitle) {
-      await this.client.post("/pages/update", {
-        pageId: newPageId,
-        title: requestedTitle,
-      });
-    }
-
-    // 2. Move to parent if needed
-    if (parentPageId) {
-      await this.movePage(newPageId, parentPageId);
-    }
-
-    // Return the final page object
-    return this.getPage(newPageId);
+    const page = response.data.data;
+    // The content is not echoed back, to keep tool results small.
+    return { data: filterPage(page), success: response.data.success };
   }
 
   /**
-   * Update a page's content and optionally its title.
-   * Leverages WebSocket collaboration to update content without changing Page ID.
+   * Update a page's title and/or content through the native `pages/update`
+   * endpoint. `operation` replaces the whole content (default) or adds the
+   * Markdown at the end (`append`) or at the beginning (`prepend`) of the page.
    */
-  async updatePage(pageId: string, content: string, title?: string) {
+  async updatePage(
+    pageId: string,
+    content?: string,
+    title?: string,
+    operation: ContentOperation = "replace",
+  ) {
     await this.ensureAuthenticated();
-
-    // 1. Update Title via REST API if provided
-    if (title) {
-      await this.client.post("/pages/update", { pageId, title });
+    if (content === undefined && !title) {
+      throw new Error("Nothing to update: provide content and/or title.");
     }
-
-    // 2. Update Content via WebSocket
-    let collabToken = "";
-    try {
-      const baseURL = this.client.defaults.baseURL || "";
-      collabToken = await getCollabToken(baseURL, this.token!);
-      await updatePageContentRealtime(pageId, content, collabToken, baseURL);
-    } catch (error: any) {
-      console.error(
-        "Failed to update page content via realtime collaboration:",
-        error,
-      );
-      const tokenPreview = collabToken
-        ? collabToken.substring(0, 15) + "..."
-        : "null";
-      throw new Error(
-        `Failed to update page content: ${error.message} (Token: ${tokenPreview})`,
-      );
-    }
-
+    const response = await this.client.post("/pages/update", {
+      pageId,
+      ...(title && { title }),
+      ...(content !== undefined && {
+        content: prepareMarkdownForDocmost(content),
+        format: "markdown",
+        operation,
+      }),
+    });
+    const page = response.data.data;
     return {
-      success: true,
-      modified: true,
-      message: "Page updated successfully.",
-      pageId: pageId,
+      success: response.data.success,
+      pageId,
+      title: page?.title,
+      updatedAt: page?.updatedAt,
+      ...(content !== undefined && { operation }),
     };
   }
 
@@ -417,7 +367,9 @@ server.registerTool(
 server.registerTool(
   "get_page",
   {
-    description: "Get details and content of a specific page by ID",
+    description:
+      "Get details and content (Markdown, same syntax as create_page) of a specific page by ID. " +
+      "The content can be edited and sent back to update_page as is.",
     inputSchema: {
       pageId: z.string(),
     },
@@ -428,15 +380,21 @@ server.registerTool(
   },
 );
 
-// Tool: create_page (Smart)
+const MARKDOWN_HELP =
+  "Markdown (GitHub flavour) converted by Docmost itself. Also supported: callouts ':::info|success|warning|danger' ... ':::', " +
+  "task lists '- [x]', '<details><summary>…</summary>…</details>', math '$…$' / '$$…$$', '<br>' in table cells, " +
+  "internal links '[text](/s/<space-slug>/p/<page-slug>)', page mentions '[@Title](mention:page:<pageId>:<slugId>)'. " +
+  "Do not repeat the title as a heading in the content.";
+
+// Tool: create_page
 server.registerTool(
   "create_page",
   {
     description:
-      "Create a new page with content (automatically moves it to the correct hierarchy).",
+      "Create a new page with Markdown content, optionally under a parent page. Returns the page metadata (not the content).",
     inputSchema: {
-      title: z.string().describe("Title of the page"),
-      content: z.string().describe("Markdown content"),
+      title: z.string().describe("Title of the page (kept verbatim)"),
+      content: z.string().describe(MARKDOWN_HELP),
       spaceId: z.string(),
       parentPageId: z
         .string()
@@ -455,20 +413,31 @@ server.registerTool(
   },
 );
 
-// Tool: update_page (Safe)
+// Tool: update_page
 server.registerTool(
   "update_page",
   {
     description:
-      "Update a page's content and/or title via realtime collaboration (preserves Page ID and history).",
+      "Update a page's title and/or content in place (same page ID, history kept). " +
+      "operation 'replace' (default) replaces the whole content; 'append' / 'prepend' only add the given Markdown " +
+      "at the end / beginning, without resending the rest of the page (cheaper for logs and additions).",
     inputSchema: {
       pageId: z.string().describe("ID of the page to update"),
-      content: z.string().describe("New Markdown content"),
+      content: z.string().optional().describe(MARKDOWN_HELP),
       title: z.string().optional().describe("Optional new title"),
+      operation: z
+        .enum(["replace", "append", "prepend"])
+        .optional()
+        .describe("How the content is applied (default: replace)"),
     },
   },
-  async ({ pageId, content, title }) => {
-    const result = await docmostClient.updatePage(pageId, content, title);
+  async ({ pageId, content, title, operation }) => {
+    const result = await docmostClient.updatePage(
+      pageId,
+      content,
+      title,
+      operation ?? "replace",
+    );
     return jsonContent(result);
   },
 );
@@ -478,7 +447,7 @@ server.registerTool(
   "move_page",
   {
     description:
-      "Move a page to a new parent (nesting) or root. Essential for organizing pages created via 'import_page'.",
+      "Move a page to a new parent (nesting) or root.",
     inputSchema: {
       pageId: z.string(),
       parentPageId: z
