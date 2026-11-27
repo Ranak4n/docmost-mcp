@@ -1,6 +1,6 @@
 {
   "name": "docmost-mcp",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "A Model Context Protocol (MCP) server for Docmost, allowing AI agents to manage documentation spaces and pages.",
   "main": "build/index.js",
   "bin": {
@@ -10,7 +10,8 @@
     "build": "tsc",
     "start": "node build/index.js",
     "watch": "tsc --watch",
-    "inspector": "npx @modelcontextprotocol/inspector --config mcp_config.json"
+    "inspector": "npx @modelcontextprotocol/inspector --config mcp_config.json",
+    "test": "tsc && node --test test/*.test.mjs"
   },
   "keywords": [
     "mcp",
@@ -23,27 +24,11 @@
   "license": "MIT",
   "type": "module",
   "dependencies": {
-    "@hocuspocus/provider": "^3.4.4",
-    "@hocuspocus/transformer": "^3.4.4",
     "@modelcontextprotocol/sdk": "^1.25.3",
-    "@tiptap/core": "^3.18.0",
-    "@tiptap/extension-image": "^3.18.0",
-    "@tiptap/extension-link": "^3.18.0",
-    "@tiptap/extension-list": "^3.18.0",
-    "@tiptap/extension-table": "3.18.0",
-    "@tiptap/html": "^3.18.0",
-    "@tiptap/starter-kit": "^3.18.0",
-    "@types/jsdom": "^27.0.0",
     "axios": "^1.6.0",
-    "form-data": "^4.0.0",
-    "jsdom": "^27.4.0",
-    "marked": "^17.0.1",
-    "ws": "^8.19.0",
-    "yjs": "^13.6.29",
     "zod": "^3.22.0"
   },
   "devDependencies": {
-    "@types/form-data": "^2.5.0",
     "@types/node": "^20.0.0",
     "typescript": "^5.0.0"
   }
