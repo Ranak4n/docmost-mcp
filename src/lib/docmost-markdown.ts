@@ -12,90 +12,59 @@
  * - internal links (`/s/...` or `/p/...`), sent with `data-internal="true"`
  *   so that Docmost treats them as links between pages;
  * - line breaks inside table cells, which the server's Markdown export
- *   flattens into three spaces.
+ *   flattens into three spaces;
+ * - math formulas, images, attachment blocks and tabs (see math.ts, files.ts
+ *   and tabs.ts).
  */
+import {
+  escapeHtml,
+  markdownPattern,
+  outsideFences,
+  plain,
+} from "./markdown-utils.js";
+import { fixStoredMath, MathItem, prepareMath, restoreMath } from "./math.js";
+import { prepareImages, restoreFiles } from "./files.js";
+import { restoreTabs } from "./tabs.js";
+
+export { fixStoredMath };
+export type { MathItem };
 
 const MENTION_LINK = /\[@([^\]\n]*)\]\(mention:(page|user):([0-9a-zA-Z-]+)(?::([0-9a-zA-Z_-]+))?\)/g;
 const INTERNAL_LINK = /(?<!!)\[([^\]\n]+)\]\((\/(?:s|p)\/[^)\s]+)\)/g;
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+/** Mentions and internal links of a piece of Markdown (outside code), as Docmost HTML. */
+function prepareLinks(text: string): string {
+  return text
+    .replace(MENTION_LINK, (_m, label: string, type: string, id: string, slug?: string) => {
+      const shown = type === "user" ? label.replace(/^@/, "") : label;
+      const attrs = [
+        `data-type="mention"`,
+        `data-id="${Math.random().toString(36).slice(2, 14)}"`,
+        `data-label="${escapeHtml(shown)}"`,
+        `data-entity-type="${type}"`,
+        `data-entity-id="${escapeHtml(id)}"`,
+        ...(slug ? [`data-slug-id="${escapeHtml(slug)}"`] : []),
+      ];
+      return `<span ${attrs.join(" ")}>${escapeHtml(shown)}</span>`;
+    })
+    .replace(
+      INTERNAL_LINK,
+      (_m, label: string, href: string) =>
+        `<a href="${escapeHtml(href)}" data-internal="true">${label}</a>`,
+    );
 }
 
 /**
- * Applies `transform` to the Markdown outside fenced code blocks, so that
- * examples of the syntax inside code blocks are left untouched.
+ * Prepares Markdown written by the agent before sending it to Docmost, and
+ * lists the math formulas it contains (to check them once stored).
  */
-function outsideFences(markdown: string, transform: (text: string) => string): string {
-  const out: string[] = [];
-  let fence: { char: string; size: number } | null = null;
-  let buffer: string[] = [];
-
-  const flush = () => {
-    if (buffer.length) {
-      out.push(transform(buffer.join("\n")));
-      buffer = [];
-    }
-  };
-
-  for (const line of markdown.split("\n")) {
-    if (fence === null) {
-      const open = line.match(/^\s{0,3}(`{3,}|~{3,})/);
-      if (open) {
-        flush();
-        fence = { char: open[1][0], size: open[1].length };
-        out.push(line);
-      } else {
-        buffer.push(line);
-      }
-    } else {
-      out.push(line);
-      const close = line.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
-      if (close && close[1][0] === fence.char && close[1].length >= fence.size) {
-        fence = null;
-      }
-    }
-  }
-  flush();
-  return out.join("\n");
-}
-
-/** Same as `outsideFences`, also skipping inline code spans. */
-function outsideCode(markdown: string, transform: (text: string) => string): string {
-  return outsideFences(markdown, (text) =>
-    text
-      .split(/(`+[^`\n]*?`+)/g)
-      .map((part, i) => (i % 2 === 1 ? part : transform(part)))
-      .join(""),
-  );
+export function prepareContent(markdown: string): { markdown: string; math: MathItem[] } {
+  return prepareMath(prepareImages(markdown), prepareLinks);
 }
 
 /** Prepares Markdown written by the agent before sending it to Docmost. */
 export function prepareMarkdownForDocmost(markdown: string): string {
-  return outsideCode(markdown, (text) =>
-    text
-      .replace(MENTION_LINK, (_m, label: string, type: string, id: string, slug?: string) => {
-        const shown = type === "user" ? label.replace(/^@/, "") : label;
-        const attrs = [
-          `data-type="mention"`,
-          `data-id="${Math.random().toString(36).slice(2, 14)}"`,
-          `data-label="${escapeHtml(shown)}"`,
-          `data-entity-type="${type}"`,
-          `data-entity-id="${escapeHtml(id)}"`,
-          ...(slug ? [`data-slug-id="${escapeHtml(slug)}"`] : []),
-        ];
-        return `<span ${attrs.join(" ")}>${escapeHtml(shown)}</span>`;
-      })
-      .replace(
-        INTERNAL_LINK,
-        (_m, label: string, href: string) =>
-          `<a href="${escapeHtml(href)}" data-internal="true">${label}</a>`,
-      ),
-  );
+  return prepareContent(markdown).markdown;
 }
 
 interface MentionInfo {
@@ -128,21 +97,6 @@ function collectMentions(node: any, out: MentionInfo[]): void {
       textSoFar = "";
     }
   }
-}
-
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** Regex matching `text` as the server's Markdown writes it (characters may be backslash-escaped). */
-function markdownPattern(text: string): string {
-  return Array.from(text)
-    .map((ch) => (/[A-Za-z0-9\s]/.test(ch) ? escapeRegex(ch) : `\\\\?${escapeRegex(ch)}`))
-    .join("");
-}
-
-function plain(markdown: string): string {
-  return markdown.replace(/\\(.)/g, "$1").replace(/[*_`]/g, "");
 }
 
 /** Rewrites mentions (lost by the server's Markdown export) as mention links. */
@@ -195,7 +149,14 @@ function restoreTableBreaks(markdown: string): string {
   );
 }
 
-/** Post-processes the Markdown returned by Docmost for a page. */
-export function restoreMarkdownFromDocmost(markdown: string, json: any): string {
-  return restoreTableBreaks(restoreMentions(markdown || "", json));
+/**
+ * Post-processes the Markdown returned by Docmost for a page. Problems that
+ * would make a written-back page differ are added to `warnings`.
+ */
+export function restoreMarkdownFromDocmost(markdown: string, json: any, warnings: string[] = []): string {
+  let md = restoreMentions(markdown || "", json);
+  md = restoreMath(md, json);
+  md = restoreFiles(md, json);
+  md = restoreTabs(md, json, warnings);
+  return restoreTableBreaks(md);
 }

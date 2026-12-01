@@ -9,14 +9,17 @@ import {
   filterPage,
   filterSearchResult,
 } from "./lib/filters.js";
-import { readFileSync } from "fs";
+import { readFileSync, promises as fsp } from "fs";
 import { fileURLToPath } from "url";
-import { dirname, join } from "path";
+import { basename, dirname, extname, join, resolve, sep } from "path";
 import { performLogin } from "./lib/auth-utils.js";
 import {
-  prepareMarkdownForDocmost,
+  fixStoredMath,
+  MathItem,
+  prepareContent,
   restoreMarkdownFromDocmost,
 } from "./lib/docmost-markdown.js";
+import { fileSnippet } from "./lib/files.js";
 
 export type ContentOperation = "replace" | "append" | "prepend";
 
@@ -31,6 +34,58 @@ const VERSION = packageJson.version;
 const API_URL = process.env.DOCMOST_API_URL;
 const EMAIL = process.env.DOCMOST_EMAIL;
 const PASSWORD = process.env.DOCMOST_PASSWORD;
+// Optional: directories (separated by ':') that upload_file may read from.
+const UPLOAD_ROOTS = (process.env.DOCMOST_UPLOAD_ROOTS || "")
+  .split(":")
+  .map((p) => p.trim())
+  .filter(Boolean)
+  .map((p) => resolve(p));
+
+const MIME_TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".csv": "text/csv",
+  ".json": "application/json",
+  ".zip": "application/zip",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".odt": "application/vnd.oasis.opendocument.text",
+  ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+  ".mp4": "video/mp4",
+  ".mp3": "audio/mpeg",
+};
+
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+/** Path of a Docmost file URL, without the server address (as the editor writes it). */
+function filePath(url: string): string {
+  try {
+    return new URL(url, "http://localhost").pathname;
+  } catch {
+    return url;
+  }
+}
+
+function describeFile(f: any) {
+  const path = filePath(f.url || `/api/files/${f.id}/${f.fileName}`);
+  return {
+    id: f.id,
+    fileName: f.fileName,
+    mimeType: f.mimeType,
+    fileSize: f.fileSize,
+    pageId: f.pageId,
+    createdAt: f.createdAt,
+    path,
+    content: fileSnippet({ ...f, path }),
+  };
+}
 
 if (!API_URL || !EMAIL || !PASSWORD) {
   console.error(
@@ -163,9 +218,11 @@ class DocmostClient {
       this.client.post("/pages/info", { pageId }),
     ]);
     const resultData = mdResponse.data.data;
+    const warnings: string[] = [];
     const content = restoreMarkdownFromDocmost(
       typeof resultData.content === "string" ? resultData.content : "",
       jsonResponse.data?.data?.content,
+      warnings,
     );
 
     // Always fetch subpages to provide context to the agent
@@ -179,7 +236,47 @@ class DocmostClient {
     return {
       data: filterPage(resultData, content, subpages),
       success: mdResponse.data.success,
+      ...(warnings.length && { warnings }),
     };
+  }
+
+  /**
+   * Docmost stores '&', '<' and '>' of a formula as HTML entities, whatever the
+   * input format. When the written formulas contain one of them, the stored
+   * math nodes are set back to the written text through the JSON format.
+   *
+   * The stored document is read again first: for an update, only once its
+   * `updatedAt` has moved past `previousUpdatedAt`, so that a document not yet
+   * saved (page open in a browser...) is never written back over the update.
+   */
+  private async fixMath(
+    pageId: string,
+    math: MathItem[],
+    operation: ContentOperation,
+    previousUpdatedAt?: string,
+  ): Promise<string[]> {
+    let info: any = null;
+    for (let attempt = 0; attempt < 15; attempt++) {
+      const response = await this.client.post("/pages/info", { pageId });
+      info = response.data?.data;
+      if (!previousUpdatedAt || new Date(info?.updatedAt) > new Date(previousUpdatedAt)) break;
+      info = null;
+      await sleep(200);
+    }
+    if (!info?.content) {
+      return ["Math formulas containing '&', '<' or '>' could not be checked (page not saved yet): Docmost may show them as '&amp;', '&lt;', '&gt;'. Read the page and write it again."];
+    }
+    const result = fixStoredMath(info.content, math, operation);
+    if (result.warning) return [result.warning];
+    if (result.changed) {
+      await this.client.post("/pages/update", {
+        pageId,
+        content: info.content,
+        format: "json",
+        operation: "replace",
+      });
+    }
+    return [];
   }
 
   /**
@@ -194,18 +291,28 @@ class DocmostClient {
     parentPageId?: string,
   ) {
     await this.ensureAuthenticated();
+    const prepared = prepareContent(content || "");
     const response = await this.client.post("/pages/create", {
       spaceId,
       title: (title || "").replace(/\s+/g, " ").trim(),
       ...(parentPageId && { parentPageId }),
       ...(content && {
-        content: prepareMarkdownForDocmost(content),
+        content: prepared.markdown,
         format: "markdown",
       }),
     });
     const page = response.data.data;
+    // The content is stored by pages/create itself: no need to wait for it.
+    const delicate = prepared.math.filter((m) => /[&<>]/.test(m.latex));
+    const warnings = delicate.length
+      ? await this.fixMath(page.id, prepared.math, "replace")
+      : [];
     // The content is not echoed back, to keep tool results small.
-    return { data: filterPage(page), success: response.data.success };
+    return {
+      data: filterPage(page),
+      success: response.data.success,
+      ...(warnings.length && { warnings }),
+    };
   }
 
   /**
@@ -223,23 +330,72 @@ class DocmostClient {
     if (content === undefined && !title) {
       throw new Error("Nothing to update: provide content and/or title.");
     }
+    const prepared = prepareContent(content ?? "");
+    const delicate =
+      content !== undefined && prepared.math.some((m) => /[&<>]/.test(m.latex));
+    const previousUpdatedAt = delicate
+      ? (await this.client.post("/pages/info", { pageId })).data?.data?.updatedAt
+      : undefined;
     const response = await this.client.post("/pages/update", {
       pageId,
       ...(title && { title }),
       ...(content !== undefined && {
-        content: prepareMarkdownForDocmost(content),
+        content: prepared.markdown,
         format: "markdown",
         operation,
       }),
     });
     const page = response.data.data;
+    const warnings = delicate
+      ? await this.fixMath(pageId, prepared.math, operation, previousUpdatedAt)
+      : [];
     return {
       success: response.data.success,
       pageId,
       title: page?.title,
       updatedAt: page?.updatedAt,
       ...(content !== undefined && { operation }),
+      ...(warnings.length && { warnings }),
     };
+  }
+
+  /**
+   * Upload a local file to a page (POST /files/upload, multipart). Docmost
+   * requires edit rights on the page. The file is only stored: the returned
+   * `content` (image or attachment block) must then be put in the page.
+   */
+  async uploadFile(pageId: string, localPath: string, fileName?: string) {
+    await this.ensureAuthenticated();
+    const real = await fsp.realpath(localPath);
+    if (
+      UPLOAD_ROOTS.length &&
+      !UPLOAD_ROOTS.some((root) => real === root || real.startsWith(root + sep))
+    ) {
+      throw new Error(
+        `Upload refused: ${real} is outside DOCMOST_UPLOAD_ROOTS (${UPLOAD_ROOTS.join(", ")}).`,
+      );
+    }
+    const stat = await fsp.stat(real);
+    if (!stat.isFile()) throw new Error(`Not a regular file: ${real}`);
+    const name = (fileName || basename(real)).trim();
+    const type = MIME_TYPES[extname(name).toLowerCase()] || "application/octet-stream";
+
+    const form = new FormData();
+    // Docmost reads the fields sent before the file only: pageId comes first.
+    form.append("pageId", pageId);
+    form.append("file", new Blob([await fsp.readFile(real)], { type }), name);
+    const response = await this.client.post("/files/upload", form, {
+      headers: { "Content-Type": "multipart/form-data" },
+      maxBodyLength: Infinity,
+    });
+    const file = response.data?.data ?? response.data;
+    return describeFile(file);
+  }
+
+  /** Files uploaded to a page, with the content that displays each of them. */
+  async listAttachments(pageId: string) {
+    const files = await this.paginateAll("/pages/attachments", { pageId });
+    return files.map((f) => describeFile(f));
   }
 
   async search(query: string, spaceId?: string) {
@@ -382,9 +538,12 @@ server.registerTool(
 
 const MARKDOWN_HELP =
   "Markdown (GitHub flavour) converted by Docmost itself. Also supported: callouts ':::info|success|warning|danger' ... ':::', " +
-  "task lists '- [x]', '<details><summary>…</summary>…</details>', math '$…$' / '$$…$$', '<br>' in table cells, " +
-  "internal links '[text](/s/<space-slug>/p/<page-slug>)', page mentions '[@Title](mention:page:<pageId>:<slugId>)'. " +
-  "Do not repeat the title as a heading in the content.";
+  "task lists '- [x]', '<details><summary>…</summary>…</details>', math '$…$' / '$$…$$' (plain LaTeX, no extra escaping), " +
+  "'<br>' in table cells, footnotes '[^1]', internal links '[text](/s/<space-slug>/p/<page-slug>)', " +
+  "page mentions '[@Title](mention:page:<pageId>:<slugId>)', images and attachment blocks as returned by upload_file " +
+  "or get_page ('<img …>', '<div data-type=\"attachment\" …></div>'), and tabs as returned by get_page " +
+  "('<div data-type=\"tabs\">' … '<div data-type=\"tabPanel\">', blank line, Markdown, blank line, '</div></div>' … '</div>'). " +
+  "Keep the HTML of images, attachments and tabs as it is. Do not repeat the title as a heading in the content.";
 
 // Tool: create_page
 server.registerTool(
@@ -438,6 +597,42 @@ server.registerTool(
       title,
       operation ?? "replace",
     );
+    return jsonContent(result);
+  },
+);
+
+// Tool: upload_file
+server.registerTool(
+  "upload_file",
+  {
+    description:
+      "Upload a local file (image, PDF, document...) to a page. The file is only stored: put the returned 'content' " +
+      "(an image, or an attachment block for other files) in the page with update_page (e.g. operation 'append'). " +
+      "Files cannot be deleted by a space member (Docmost restricts it to space admins).",
+    inputSchema: {
+      pageId: z.string().describe("Page the file belongs to (edit rights required)"),
+      filePath: z.string().describe("Path of the file on the machine running this MCP server"),
+      fileName: z.string().optional().describe("Optional file name shown in Docmost (default: the file's name)"),
+    },
+  },
+  async ({ pageId, filePath, fileName }) => {
+    const result = await docmostClient.uploadFile(pageId, filePath, fileName);
+    return jsonContent(result);
+  },
+);
+
+// Tool: list_attachments
+server.registerTool(
+  "list_attachments",
+  {
+    description:
+      "List the files uploaded to a page, with the 'content' (image or attachment block) that displays each of them.",
+    inputSchema: {
+      pageId: z.string(),
+    },
+  },
+  async ({ pageId }) => {
+    const result = await docmostClient.listAttachments(pageId);
     return jsonContent(result);
   },
 );
