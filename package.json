@@ -1,6 +1,6 @@
 {
   "name": "docmost-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "A Model Context Protocol (MCP) server for Docmost, allowing AI agents to manage documentation spaces and pages.",
   "main": "build/index.js",
   "bin": {
